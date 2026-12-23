@@ -53,6 +53,15 @@ import random
 import urllib.parse
 from flask_compress import Compress
 
+try:
+    from simple_websocket import Server as _WsServer
+    from simple_websocket import ConnectionClosed as _WsClosed
+    import websocket as _ws_client
+except Exception:  # requirements.txt 未更新でも本体は落とさない
+    _WsServer = None
+    _WsClosed = Exception
+    _ws_client = None
+
 app = Flask(__name__)
 Compress(app)
 
@@ -1159,6 +1168,7 @@ _PROTECT_JS = r"""
     function _trace() {}
     var __CFG = window.__RELAY_CFG || {};
     var _BASE = __CFG.base || '';
+    var _DOC_BASE = __CFG.docBase || _BASE;
     var _DISABLE_SW = !!__CFG.disableSw;
     var _IS_CHALLENGE = !!__CFG.isChallenge;
     var _IS_TOP_DOC = !!__CFG.isTopDoc;
@@ -1213,14 +1223,25 @@ _PROTECT_JS = r"""
         try {
             if (/^(https?:)?\/\//i.test(url)) {
                 var current = new URL(url, location.href);
-                if (current.origin === _PROXY_ORIGIN) return url;
+                if (current.origin === _PROXY_ORIGIN) {
+                    // location.href 基準で組み立てられた絶対URL
+                    // (例: new URL('/assets/x.mp3', location.href)) は
+                    // パス部分が上流サイトのパス。リレー自身を指す
+                    // /go?url=<リレーURL> にすると自己参照で壊れるので、
+                    // 上流オリジンに付け替えてから包む。
+                    if (current.pathname === '/go' || current.pathname === '/ws' ||
+                        current.pathname.indexOf('/__relay/') === 0) return url;
+                    var upstream = new URL(
+                        current.pathname + current.search + current.hash, _DOC_BASE);
+                    return '/go?url=' + encodeURIComponent(upstream.href);
+                }
             }
         } catch(e) {}
         if (url.startsWith('http://') || url.startsWith('https://') || url.startsWith('//')) {
             return '/go?url=' + encodeURIComponent(url);
         }
         try {
-            var abs = new URL(url, _BASE).href;
+            var abs = new URL(url, _DOC_BASE).href;
             return '/go?url=' + encodeURIComponent(abs);
         } catch(e) {}
         return url;
@@ -2107,28 +2128,93 @@ try {
         var _open = window.open;
         window.open = function(url, n, f) { return _open.call(window, _toProxy(url), n, f); };
     } catch(e) {}
+    // HTML断片(fetch/XHRで取ってinnerHTMLに入れる部品)の中の相対URLは、
+    // 断片自身の場所ではなくホスト文書の<base>基準で解決されるのが
+    // ブラウザの仕様。サーバ側でその基準が分かるようヘッダで渡す。
+    // (x-relay* は上流へ転送されない)
+    function _relayHeaders(init) {
+        try {
+            var h = new Headers((init && init.headers) || undefined);
+            if (!h.has('X-Relay-Doc-Base')) h.set('X-Relay-Doc-Base', _DOC_BASE);
+            var out = {};
+            if (init) { for (var k in init) out[k] = init[k]; }
+            out.headers = h;
+            return out;
+        } catch(e) { return init; }
+    }
     try {
         var _xhrOpen = XMLHttpRequest.prototype.open;
+        var _xhrSetHeader = XMLHttpRequest.prototype.setRequestHeader;
         XMLHttpRequest.prototype.open = function(method, url, async, user, password) {
-            if (arguments.length < 3) return _xhrOpen.call(this, method, _toProxy(url));
-            if (arguments.length < 4) return _xhrOpen.call(this, method, _toProxy(url), async);
-            if (arguments.length < 5) return _xhrOpen.call(this, method, _toProxy(url), async, user);
-            return _xhrOpen.call(this, method, _toProxy(url), async, user, password);
+            var pu = _toProxy(url);
+            var r;
+            if (arguments.length < 3) r = _xhrOpen.call(this, method, pu);
+            else if (arguments.length < 4) r = _xhrOpen.call(this, method, pu, async);
+            else if (arguments.length < 5) r = _xhrOpen.call(this, method, pu, async, user);
+            else r = _xhrOpen.call(this, method, pu, async, user, password);
+            try {
+                if (typeof pu === 'string' && pu.indexOf('/go?url=') === 0) {
+                    _xhrSetHeader.call(this, 'X-Relay-Doc-Base', _DOC_BASE);
+                }
+            } catch(e) {}
+            return r;
         };
     } catch(e) {}
     try {
         var _fetch = window.fetch;
         if (_fetch) {
             window.fetch = function(input, init) {
-                if (typeof input === 'string') return _fetch.call(this, _toProxy(input), init);
+                if (typeof input === 'string') {
+                    var pu1 = _toProxy(input);
+                    if (typeof pu1 === 'string' && pu1.indexOf('/go?url=') === 0) {
+                        return _fetch.call(this, pu1, _relayHeaders(init));
+                    }
+                    return _fetch.call(this, pu1, init);
+                }
                 if (input && input.href && !input.url) return _fetch.call(this, _toProxy(input.href), init);
                 if (input && input.url) {
                     var pu = _toProxy(input.url);
                     if (pu === input.url) return _fetch.call(this, input, init);
-                    return _fetch.call(this, new Request(pu, input), init);
+                    var req = new Request(pu, input);
+                    try {
+                        var hh = new Headers(req.headers);
+                        if (!hh.has('X-Relay-Doc-Base')) hh.set('X-Relay-Doc-Base', _DOC_BASE);
+                        req = new Request(req, { headers: hh });
+                    } catch(e) {}
+                    return _fetch.call(this, req, init);
                 }
                 return _fetch.call(this, input, init);
             };
+        }
+    } catch(e) {}
+
+    // ★ WebSocket。直接 wss://外部ホスト に繋ぐとフィルタで死ぬので
+    // リレーの /ws 経由に付け替える。page= は上流へ送る Origin の決定用。
+    try {
+        var _OrigWS = window.WebSocket;
+        if (_OrigWS) {
+            var _WS = function(url, protocols) {
+                var target = String(url);
+                try {
+                    var u = new URL(target, _DOC_BASE);
+                    if ((u.protocol === 'ws:' || u.protocol === 'wss:') &&
+                        u.origin !== _PROXY_ORIGIN &&
+                        !(u.hostname === location.hostname && u.pathname === '/ws')) {
+                        var scheme = location.protocol === 'https:' ? 'wss:' : 'ws:';
+                        target = scheme + '//' + location.host + '/ws?url=' +
+                            encodeURIComponent(u.href) +
+                            '&page=' + encodeURIComponent(_BASE);
+                    }
+                } catch(e) {}
+                if (protocols === undefined) return new _OrigWS(target);
+                return new _OrigWS(target, protocols);
+            };
+            _WS.prototype = _OrigWS.prototype;
+            _WS.CONNECTING = _OrigWS.CONNECTING;
+            _WS.OPEN = _OrigWS.OPEN;
+            _WS.CLOSING = _OrigWS.CLOSING;
+            _WS.CLOSED = _OrigWS.CLOSED;
+            window.WebSocket = _WS;
         }
     } catch(e) {}
 
@@ -2138,11 +2224,21 @@ try {
         if (_OrigWorker) {
             var _shimSrc = '(' + function () {
                 var B = '__RELAY_BASE__';
+                var PO = '__RELAY_ORIGIN__';
                 function p(u) {
                     try {
                         if (/^(data:|blob:|about:|javascript:)/.test(u)) return u;
                         if (u.indexOf('/go?url=') !== -1) return u;
-                        return '/go?url=' + encodeURIComponent(new URL(u, B).href);
+                        var abs = new URL(u, B);
+                        // location.href基準で作られたリレーオリジンの絶対URLは
+                        // パスが上流のパス。自己参照 /go?url=<リレーURL> に
+                        // しないよう上流オリジンへ付け替える。
+                        if (PO && abs.origin === PO &&
+                            abs.pathname !== '/go' && abs.pathname !== '/ws' &&
+                            abs.pathname.indexOf('/__relay/') !== 0) {
+                            abs = new URL(abs.pathname + abs.search + abs.hash, B);
+                        }
+                        return '/go?url=' + encodeURIComponent(abs.href);
                     } catch (e) { return u; }
                 }
                 try {
@@ -2165,7 +2261,8 @@ try {
                     };
                 } catch (e) {}
             }.toString() + ')();';
-            _shimSrc = _shimSrc.replace('__RELAY_BASE__', JSON.stringify(_BASE));
+            _shimSrc = _shimSrc.replace('__RELAY_BASE__', JSON.stringify(_DOC_BASE));
+            _shimSrc = _shimSrc.replace('__RELAY_ORIGIN__', JSON.stringify(_PROXY_ORIGIN));
             var _WW = function (u, o) {
                 var url = String(u);
                 var out = url;
@@ -2478,11 +2575,12 @@ try {
 """
 
 
-def build_protect_script(base_url, is_challenge=False, is_top_doc=False):
+def build_protect_script(base_url, is_challenge=False, is_top_doc=False, doc_base=None):
     # 保護スクリプト本体は /__relay/protect.js として外出しし、ブラウザに
     # キャッシュさせる。ここでは実行時設定（__RELAY_CFG）の注入コードだけ返す。
     cfg = {
         "base": base_url,
+        "docBase": doc_base or base_url,
         "disableSw": DISABLE_SW,
         "isChallenge": is_challenge,
         "isTopDoc": is_top_doc,
@@ -2505,7 +2603,7 @@ def protect_markup(base_url, is_challenge=False, is_top_doc=False, nonce=None):
         f"<script{attrs}>//<![CDATA[\n"
         + build_protect_script(base_url, is_challenge, is_top_doc)
         + f"\n//]]></script>"
-        + f'<script src="/__relay/protect.js"{attrs}></script>'
+        + f'<script src="/__relay/protect.js?v=39"{attrs}></script>'
     )
 
 
@@ -2515,10 +2613,20 @@ def attach_protect_script(
     node = soup.new_tag("script")
     if nonce:
         node["nonce"] = nonce
+    _doc_base = base_url
+    try:
+        _bt = soup.find("base", href=True)
+        if _bt is not None:
+            _bh = abs_url(base_url, _bt.get("href"))
+            if _bh and str(_bh).startswith(("http://", "https://")):
+                _doc_base = str(_bh)
+    except Exception:
+        pass
     node.string = (
         "//<![CDATA[\n"
         + build_protect_script(
-            base_url, is_challenge=is_challenge, is_top_doc=is_top_doc
+            base_url, is_challenge=is_challenge, is_top_doc=is_top_doc,
+            doc_base=_doc_base,
         )
         + "\n//]]>"
     )
@@ -2529,7 +2637,7 @@ def attach_protect_script(
     else:
         soup.insert(0, node)
     ext = soup.new_tag("script")
-    ext["src"] = "/__relay/protect.js"
+    ext["src"] = "/__relay/protect.js?v=39"
     if nonce:
         ext["nonce"] = nonce
     node.insert_after(ext)
@@ -3972,6 +4080,134 @@ def relay_ping():
     return Response("", status=204)
 
 
+@app.route("/ws")
+def relay_ws():
+    # 通常のHTTP GETで来た場合 (Upgrade付きはWSGIミドルウェア側で処理)。
+    if _WsServer is None or _ws_client is None:
+        return Response(
+            "websocket relay unavailable: add simple-websocket and "
+            "websocket-client to requirements.txt\n",
+            status=501,
+            content_type="text/plain; charset=utf-8",
+        )
+    return Response(
+        "websocket relay endpoint (upgrade required)\n",
+        status=426,
+        content_type="text/plain; charset=utf-8",
+    )
+
+
+def _ws_wsgi(environ, start_response):
+    """WebSocket中継の実体。Flaskを通すとUpgradeリクエストが400になる
+    (Flask 3.1 + Werkzeug 3.1 で実測) ため、WSGI層で直接受ける。
+    protect.js が wss://外部ホスト を /ws?url=<上流>&page=<ページ> に
+    付け替えてくる。上流へは page のオリジンを Origin として送る。"""
+    def _fail(status, msg):
+        body = (msg + "\n").encode("utf-8")
+        start_response(status, [("Content-Type", "text/plain; charset=utf-8"),
+                                ("Content-Length", str(len(body)))])
+        return [body]
+
+    if _WsServer is None or _ws_client is None:
+        return _fail("501 Not Implemented",
+                     "websocket relay unavailable: add simple-websocket "
+                     "and websocket-client to requirements.txt")
+    qs = urllib.parse.parse_qs(environ.get("QUERY_STRING") or "")
+    target = (qs.get("url") or [""])[0]
+    page = (qs.get("page") or [""])[0]
+    tp = urlparse(target)
+    if tp.scheme not in ("ws", "wss") or not tp.netloc:
+        return _fail("400 Bad Request", "bad ws url")
+    if not ALLOW_PRIVATE and not host_is_public(tp.hostname or ""):
+        return _fail("403 Forbidden", "private ws target blocked")
+    subprotocols = []
+    sp = environ.get("HTTP_SEC_WEBSOCKET_PROTOCOL") or ""
+    if sp:
+        subprotocols = [x.strip() for x in sp.split(",") if x.strip()]
+    origin = ""
+    pp = urlparse(page)
+    if pp.scheme in ("http", "https") and pp.netloc:
+        origin = f"{pp.scheme}://{pp.netloc}"
+    headers = []
+    ua = environ.get("HTTP_USER_AGENT")
+    if ua:
+        headers.append(f"User-Agent: {ua}")
+    if origin:
+        headers.append(f"Origin: {origin}")
+    try:
+        upstream = _ws_client.create_connection(
+            target,
+            timeout=20,
+            header=headers,
+            subprotocols=subprotocols or None,
+            suppress_origin=bool(origin),
+        )
+    except Exception as e:
+        log.info("ws upstream connect failed: %s (%s)", target[:90], e)
+        return _fail("502 Bad Gateway", "ws upstream connect failed")
+    environ["HTTP_CONNECTION"] = "Upgrade"
+    try:
+        client = _WsServer.accept(environ, subprotocols=subprotocols or None)
+    except Exception as e:
+        try:
+            upstream.close()
+        except Exception:
+            pass
+        log.info("ws accept failed: %s", e)
+        return _fail("400 Bad Request", "ws accept failed")
+    log.info("ws relay open: %s origin=%s", target[:90], origin or "-")
+
+    def _pump_up():
+        try:
+            while True:
+                msg = client.receive()
+                if msg is None:
+                    break
+                if isinstance(msg, (bytes, bytearray)):
+                    upstream.send_binary(bytes(msg))
+                else:
+                    upstream.send(msg)
+        except Exception:
+            pass
+        finally:
+            try:
+                upstream.close()
+            except Exception:
+                pass
+
+    threading.Thread(target=_pump_up, daemon=True).start()
+    try:
+        while True:
+            msg = upstream.recv()
+            if msg is None or msg == "":
+                if not upstream.connected:
+                    break
+                continue
+            client.send(msg)
+    except Exception:
+        pass
+    finally:
+        try:
+            client.close()
+        except Exception:
+            pass
+        try:
+            upstream.close()
+        except Exception:
+            pass
+    log.info("ws relay closed: %s", target[:90])
+    return []
+
+
+def _ws_middleware(wsgi_app):
+    def _app(environ, start_response):
+        if (environ.get("PATH_INFO") == "/ws"
+                and (environ.get("HTTP_UPGRADE") or "").lower() == "websocket"):
+            return _ws_wsgi(environ, start_response)
+        return wsgi_app(environ, start_response)
+    return _app
+
+
 @app.route("/__relay/protect.js")
 def relay_protect_js():
     # 保護スクリプト本体。内容は起動中不変なので長めにキャッシュさせる。
@@ -5097,6 +5333,38 @@ def proxy(path, upstream_data=None, upstream_content_type=None):
                 html = body.decode(encoding, errors="replace")
             except LookupError:
                 html = body.decode("utf-8", errors="replace")
+
+            # ★ HTML断片 (fetch/XHR で取って innerHTML に入れる部品)。
+            # 断片内の相対URLは断片自身の場所ではなくホスト文書の
+            # <base> 基準で解決されるのがブラウザ仕様。protect.js が
+            # X-Relay-Doc-Base でその基準を渡してくるので、それで書き換える。
+            # protectスクリプトやホームボタン等の注入もしない
+            # (断片に混ざると二重実行・DOM汚染になる)。
+            if dest_header == "empty":
+                frag_base = (request.headers.get("X-Relay-Doc-Base") or "").strip()
+                if not frag_base.startswith(("http://", "https://")):
+                    frag_base = referer_page_url or effective_url
+                frag_soup = BeautifulSoup(html, "lxml")
+                for style_el in frag_soup.find_all("style"):
+                    css_text = style_el.get_text()
+                    if css_text and ("url(" in css_text or "@import" in css_text):
+                        style_el.clear()
+                        style_el.append(rewrite_css_urls(css_text, frag_base))
+                frag_soup = rewrite_html_urls(frag_soup, frag_base)
+                log.info(
+                    "fragment html: %s base=%s", safe_target_url, frag_base[:80]
+                )
+                frag_headers = [
+                    (k, v) for k, v in html_headers
+                    if k.lower() != "cache-control"
+                ]
+                frag_headers.append(("Cache-Control", "no-store"))
+                return Response(
+                    str(frag_soup),
+                    status=r.status_code,
+                    content_type="text/html; charset=utf-8",
+                    headers=frag_headers,
+                )
 
             # ★ 広告SDK の配線を外す（プレイヤーDOMには触らない）
             adsdk_site = adsdk_detect(html)
@@ -6864,7 +7132,7 @@ def _eng_key_put(u, body):
 # ---------- routes ----------
 
 
-application = app.wsgi_app
+application = _ws_middleware(app.wsgi_app)
 
 
 def _force_http11():
