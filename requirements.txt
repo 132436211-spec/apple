@@ -7,3 +7,5 @@ lxml
 urllib3
 chardet
 zstandard
+simple-websocket
+websocket-client
